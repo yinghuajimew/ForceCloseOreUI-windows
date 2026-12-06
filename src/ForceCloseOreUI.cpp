@@ -45,6 +45,39 @@ static bool outOfTime() {
 }
 
 // ============================================================
+// Early diagnostic log — 用**绝对路径**写，不依赖 getConfigDir 的结果。
+//
+// 为什么需要它：WriteLog 在 g_logFilePath 为空时什么都不写。而
+// getConfigDir() 在多级目录都建不出来时会返回相对路径兜底，兜底也写不了，
+// 于是整个 mod 变成「加载成功但完全静默」——最难受的一种失败。
+// 这条日志固定写到 <本 DLL 所在目录>\early.log，先确保有据可查。
+// ============================================================
+static void EarlyLog(const char* fmt, ...) {
+    char msg[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    char path[MAX_PATH]{};
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)&EarlyLog, &self);
+    if (!GetModuleFileNameA(self, path, MAX_PATH))
+        return;
+    char* s = strrchr(path, '\\');
+    if (!s) return;
+    *(s + 1) = 0;
+    strcat_s(path, "early.log");
+
+    if (FILE* f = fopen(path, "a")) {
+        fprintf(f, "[%lu] %s\n", GetCurrentProcessId(), msg);
+        fclose(f);
+    }
+}
+
+// ============================================================
 // Logging (console + file, same dual-channel idea as Android)
 // ============================================================
 static void WriteLog(const char* level, const char* fmt, ...) {
@@ -174,9 +207,18 @@ static std::string getConfigDir() {
     candidates.push_back((fs::path("mods") / "ForceCloseOreUI").string() + "\\");
 
     for (auto& dir : candidates) {
-        if (!CreateDirectoryA(dir.c_str(), nullptr) &&
-            GetLastError() != ERROR_ALREADY_EXISTS)
+        // 必须建**多级**目录：CreateDirectoryA 只能建最后一级，父目录不存在时
+        // 返回 ERROR_PATH_NOT_FOUND(3)。而 %APPDATA%\Minecraft Bedrock\mods\
+        // 这类路径在 UWP 容器或首次运行时往往整条都不存在，于是所有候选全灭，
+        // 最终落到 `mods\ForceCloseOreUI\` 兜底 —— 但父目录同样没有，连日志都
+        // 写不出来，表现为「mod 加载成功却毫无动静」。
+        std::error_code mkec;
+        fs::create_directories(dir, mkec);
+        const bool dirOk = fs::exists(dir);
+        EarlyLog("candidate [%s] mkec=%d exists=%d", dir.c_str(), mkec.value(), (int)dirOk);
+        if (mkec && !dirOk) {
             continue;
+        }
 
         // Test writability
         std::string test = dir + ".test";
@@ -185,10 +227,12 @@ static std::string getConfigDir() {
                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
                                nullptr);
         if (h == INVALID_HANDLE_VALUE) {
+            EarlyLog("  not writable [%s] err=%lu", dir.c_str(), GetLastError());
             LOGI("Path not writable: %s (err=%lu)", dir.c_str(), GetLastError());
             continue;
         }
         CloseHandle(h);
+        EarlyLog("  writable OK, chosen");
 
         g_configDir   = dir;
         g_logFilePath = dir + "debug.log";
@@ -197,10 +241,15 @@ static std::string getConfigDir() {
         return g_configDir;
     }
 
-    // Last-resort fallback
-    g_configDir   = "mods\\ForceCloseOreUI\\";
+    // Last-resort fallback：同样要建多级目录，否则连日志都写不出来，
+    // 用户只会看到「mod 好像没生效」而没有任何线索。
+    g_configDir = "mods\\ForceCloseOreUI\\";
+    {
+        std::error_code ec2;
+        fs::create_directories(g_configDir, ec2);
+    }
     g_logFilePath = g_configDir + "debug.log";
-    LOGE("All preferred paths failed; using relative path.");
+    LOGE("All preferred paths failed; using relative path: %s", g_configDir.c_str());
     return g_configDir;
 }
 
@@ -628,7 +677,11 @@ static void detoursDetach(void** pOrig, void* pDetour) {
 // 返回 false = 观察期结束仍未被调用，或全局预算耗尽
 // ============================================================
 static const int kWarmupWaitMs   = 2500;   // 快速判定：多数情况一两秒内就会调用
-static const int kExtendedWaitMs = 30000;  // 观察期：等游戏自己进到那个界面
+// 观察期。旧值 30 秒在实测中不够：游戏从启动到调用 OreUI 配置函数，
+// 取决于用户多快进到主菜单——有人在启动画面停留一分多钟都很正常。
+// 拆掉重建的瞬间正好错过调用，就会表现成「特征码没匹配」。
+// 90 秒基本能覆盖「启动 → 主菜单」的全程。
+static const int kExtendedWaitMs = 90000;
 
 static bool waitForHook(const char* name, uint64_t deadline) {
     const uint64_t t0 = nowMs();
@@ -713,30 +766,45 @@ static bool tryHookAt(uintptr_t addr, const char* sigStr,
     // 会把正确的钩子丢掉，表现成 "全部签名失败"。
     // 现在：超时后保留钩子继续等（观察期），只有确认钩子确实坏了才 detach。
 
-    // Try V1
+    // ---- 策略：装上就不拆，等整个预算耗尽 ----
+    //
+    // 这里有个容易被忽视的坑：特征码 Matched 说明**地址是对的**，剩下的问题
+    // 只是「游戏什么时候调用它」。而这个函数往往只在玩家进到某个界面时调一次。
+    //
+    // 旧逻辑：装 V1 → 等 32.5s → 拆 → 装 V10 → 等 32.5s → 拆 → 下一轮重来。
+    // 拆装的瞬间正好错过调用，就白等一整轮。实测中这会让 hook 彻底失败，
+    // 而日志只显示「特征码全部没匹配」，极易误判成特征码失效。
+    //
+    // 现在：V1 装上就保持，直到全局预算耗尽。中途万一真的不是 V1，
+    // 也由下一轮 attempt 换 V10 再试 —— 而不是在同一轮里来回拆。
+
     g_hookValid = false;
     orig_v1 = reinterpret_cast<OreUiInitFuncV1>(addr);
     if (detoursAttach(reinterpret_cast<void**>(&orig_v1), (void*)detour_v1)) {
+        LOGI("  [V1] hooked; waiting for the game to call it (budget until scan deadline)");
         if (waitForHook("V1", g_scanDeadline)) {
             writeMatchedSignature(sigStr, "V1", forceWrite);
             LOGI("  -> V1 VALID!"); return true;
         }
-        LOGE("  -> V1 installed but never called; wrong detour for this build.");
+        // 预算耗尽仍未调用：保留 hook（不 detach），让后续 attempt 继续观察。
+        // 只有在确实要尝试 V10 时才拆。
+        LOGI("  [V1] budget exhausted while waiting; keeping hook attached");
+        if (outOfTime()) return false;      // 全局预算没了，下一轮也没意义
+
+        // 还有余量 → 换 V10 试
         detoursDetach(reinterpret_cast<void**>(&orig_v1), (void*)detour_v1);
         orig_v1 = nullptr;
     }
 
-    // Try V10
     g_hookValid = false;
     orig_v10 = reinterpret_cast<OreUiInitFuncV10>(addr);
     if (detoursAttach(reinterpret_cast<void**>(&orig_v10), (void*)detour_v10)) {
+        LOGI("  [V10] hooked; waiting for the game to call it");
         if (waitForHook("V10", g_scanDeadline)) {
             writeMatchedSignature(sigStr, "V10", forceWrite);
             LOGI("  -> V10 VALID!"); return true;
         }
-        LOGE("  -> V10 installed but never called; wrong detour for this build.");
-        detoursDetach(reinterpret_cast<void**>(&orig_v10), (void*)detour_v10);
-        orig_v10 = nullptr;
+        LOGI("  [V10] budget exhausted while waiting");
     }
 
     return false;
@@ -828,13 +896,32 @@ static DWORD WINAPI InjectionThread(LPVOID) {
 
     // 总预算。旧实现是 50 次 × (最多等 10 秒 x 2 detour)，最坏要跑十几分钟；
     // 现在每次挂钩自己带观察期，这里只兜住总量。
-    g_scanDeadline = nowMs() + 300 * 1000;   // 5 分钟
+    // 全局预算。一轮 = 最多 9 条特征码 x (2.5s 预热 + 90s 观察)，
+    // 实际只会在命中的那条上耗满。留 10 分钟给「用户慢悠悠进菜单」的场景。
+    g_scanDeadline = nowMs() + 600 * 1000;   // 10 分钟
 
     for (int attempt = 1; attempt <= 50; ++attempt) {
         if (outOfTime()) {
             LOGE("Scan budget exhausted at attempt %d.", attempt);
             break;
         }
+
+        // 如果上一轮已经把 hook 装上了（只是还没被调用），不要重装 ——
+        // 重装会 detach 掉正在等的那一个，等于把机会重新归零。
+        // 原地继续等就行，由 waitForHook 的预算控制何时放弃。
+        if (orig_v1 || orig_v10) {
+            LOGI("=== Attempt %d/50: hook already attached, keep waiting ===", attempt);
+            const bool ok = orig_v1 ? waitForHook("V1-keep", g_scanDeadline)
+                                    : waitForHook("V10-keep", g_scanDeadline);
+            if (ok) {
+                if (orig_v1) writeMatchedSignature(g_loadedSignatures.empty() ? "" : g_loadedSignatures[0].c_str(), "V1");
+                else         writeMatchedSignature(g_loadedSignatures.empty() ? "" : g_loadedSignatures[0].c_str(), "V10");
+                LOGI("=== Hook verified on attempt %d! ===", attempt);
+                return 0;
+            }
+            continue;
+        }
+
         LOGI("=== Attempt %d/50 ===", attempt);
         if (tryInstallHook(mod)) {
             LOGI("=== Hook verified on attempt %d! ===", attempt);
@@ -854,10 +941,21 @@ static DWORD WINAPI InjectionThread(LPVOID) {
 BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hInst);
+        EarlyLog("=== DllMain(PROCESS_ATTACH) entered ===");
+
+        const char* appdata = std::getenv("APPDATA");
+        EarlyLog("APPDATA = %s", appdata ? appdata : "(null)");
+
         getConfigDir();
+        EarlyLog("getConfigDir done: dir=[%s] log=[%s]",
+                 g_configDir.c_str(), g_logFilePath.c_str());
+
         LOGI("=== ForceCloseOreUI Started (MC PE timestamp: %s) ===",
              getMcVersionStr().c_str());
+        EarlyLog("header written, timestamp=%s", getMcVersionStr().c_str());
+
         ensureConfigExists();
+        EarlyLog("ensureConfigExists done");
 
         HANDLE h = CreateThread(nullptr, 0, InjectionThread, nullptr, 0, nullptr);
         if (h) CloseHandle(h);
