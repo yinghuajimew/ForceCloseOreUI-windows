@@ -654,18 +654,22 @@ static bool waitForHook(const char* name, uint64_t deadline) {
 }
 
 // ============================================================
-// Hook callbacks — applyConfig runs BEFORE orig (same order as Android)
+// Hook callbacks — orig runs FIRST (same order as upstream / Android)
+//
+// 顺序很关键：原函数负责把 OreUI 条目填进 mConfigs，我们要改的是填好的那份。
+// 先前这里反过来（先 applyConfig 再 orig），首次调用时 map 必然还是空的，
+// applyConfig 直接 return，改写就落空了 —— 日志却显示 valid，只表现为「不生效」。
 // ============================================================
 static void detour_v1(OreUi& a1, void* a2, void* a3, void* a4, void* a5, void* a6) {
-    try { applyConfig(a1, "V1"); } catch (...) { LOGE("[V1] applyConfig threw"); }
     orig_v1(a1, a2, a3, a4, a5, a6);
+    try { applyConfig(a1, "V1"); } catch (...) { LOGE("[V1] applyConfig threw"); }
 }
 
 static void detour_v10(void* a1, void* a2, void* a3, void* a4, void* a5,
                         void* a6, void* a7, void* a8, void* a9,
                         OreUi& a10, void* a11) {
-    try { applyConfig(a10, "V10"); } catch (...) { LOGE("[V10] applyConfig threw"); }
     orig_v10(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+    try { applyConfig(a10, "V10"); } catch (...) { LOGE("[V10] applyConfig threw"); }
 }
 
 // ============================================================
