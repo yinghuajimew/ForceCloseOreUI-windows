@@ -118,17 +118,18 @@ byte comparison.
 
 ### 4. More signatures
 
-The built-in fallback list went from 1 pattern to **9**, covering roughly 2025-10 through 1.26.60:
+The built-in fallback list went from 1 pattern to **10**, covering roughly 2025-10 through 1.26.70:
 
 | Signature | Coverage |
 |---|---|
+| 1.26.70 | matches the relaxed one except the last 2 bytes (`45 89 C4`) |
 | Relaxed (stack offsets wildcarded) | 1.26.40 ~ 1.26.50 |
 | 1.26.60 | matches the relaxed one except the last 4 bytes (`45 89 C6`) |
 | 1.26.50 | exact |
 | 1.26.20 / 1.26.30 | exact |
 | 5 early patterns | 2025-10 ~ 2026-03 |
 
-The 1.26.60 pattern was taken from upstream commit `1fd8606`.
+The 1.26.60 pattern was taken from upstream commit `1fd8606`, and the 1.26.70 one from `8d04c24`.
 
 ## Building
 
